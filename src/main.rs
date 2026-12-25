@@ -4,21 +4,21 @@
 //! 1. 複製 `.env.example` 為 `.env` 並填入 SMTP 設定
 //! 2. `cargo run -- <監控目錄> <通知電子郵件>`
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
 use lettre::message::Mailbox;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
-use notify::RecursiveMode;
+use notify::{EventKind, RecursiveMode};
 use notify_debouncer_full::{new_debouncer, DebounceEventResult, DebouncedEvent};
 use sha2::{Digest, Sha256};
 
@@ -27,6 +27,9 @@ const HASHES_FILENAME: &str = "hashes.txt";
 
 /// 預設 debounce 等待時間（毫秒），避免檔案寫入中途觸發雜湊計算
 const DEFAULT_DEBOUNCE_MS: u64 = 500;
+
+/// 定期掃描間隔，補上作業系統或 debouncer 未送達的事件
+const RESCAN_INTERVAL: Duration = Duration::from_secs(60);
 
 fn main() {
     if let Err(e) = run() {
@@ -87,32 +90,45 @@ fn run() -> Result<()> {
         notify_email
     );
 
-    for result in debounce_rx {
-        match result {
-            Ok(events) => {
-                for event in events {
-                    // 單一事件處理失敗只記錄並繼續，不讓暫時性錯誤（讀檔/寄信/寫盤）終止整個監控
-                    if let Err(e) = process_debounced_event(
-                        &event,
-                        &watch_dir,
-                        &hashes_path,
-                        &mut file_hashes,
-                        &notify_email,
-                        &email_tx,
-                    ) {
-                        eprintln!("處理事件失敗，已略過: {e:#}");
-                    }
-                }
-            }
-            Err(errors) => {
+    // 開始監聽後才比對，補上程式停止期間的變動，且不留監聽空窗
+    reconcile(
+        &watch_dir,
+        &hashes_path,
+        &mut file_hashes,
+        &notify_email,
+        &email_tx,
+    )?;
+    let mut last_scan = Instant::now();
+
+    loop {
+        let wait = RESCAN_INTERVAL.saturating_sub(last_scan.elapsed());
+        let changed = match debounce_rx.recv_timeout(wait) {
+            Ok(Ok(events)) => events.iter().any(|e| needs_scan(e, &hashes_path)),
+            Ok(Err(errors)) => {
                 for e in errors {
                     eprintln!("監視錯誤: {e:?}");
                 }
+                true
             }
+            Err(RecvTimeoutError::Timeout) => true,
+            Err(RecvTimeoutError::Disconnected) => bail!("檔案監聽已中斷"),
+        };
+        if !changed && last_scan.elapsed() < RESCAN_INTERVAL {
+            continue;
         }
-    }
 
-    Ok(())
+        // 單次比對失敗只記錄並繼續，不讓暫時性錯誤終止整個監控
+        if let Err(e) = reconcile(
+            &watch_dir,
+            &hashes_path,
+            &mut file_hashes,
+            &notify_email,
+            &email_tx,
+        ) {
+            eprintln!("比對目錄失敗，稍後重試: {e:#}");
+        }
+        last_scan = Instant::now();
+    }
 }
 
 /// SMTP 連線設定，從環境變數載入
@@ -199,27 +215,22 @@ fn send_email(mailer: &SmtpTransport, from: &str, to: &str, body: &str) -> Resul
     Ok(())
 }
 
-fn process_debounced_event(
-    event: &DebouncedEvent,
+/// 事件只作為觸發掃描的訊號；略過讀取事件與程式自己的寫入，避免無限迴圈
+fn needs_scan(event: &DebouncedEvent, hashes_path: &Path) -> bool {
+    event.need_rescan()
+        || (!matches!(event.kind, EventKind::Access(_))
+            && event.paths.iter().any(|p| !is_hashes_file(p, hashes_path)))
+}
+
+/// 重新掃描目錄並與已知雜湊比對，持久化結果後排入通知郵件
+fn reconcile(
     watch_dir: &Path,
     hashes_path: &Path,
     file_hashes: &mut HashMap<String, String>,
     notify_email: &str,
     email_tx: &Sender<EmailJob>,
 ) -> Result<()> {
-    use notify::{event::ModifyKind, EventKind};
-
-    let outcome =
-        if event.need_rescan() || matches!(&event.kind, EventKind::Modify(ModifyKind::Name(_))) {
-            eprintln!("收到 rescan 旗標，重新掃描目錄...");
-            plan_rescan(watch_dir, hashes_path, file_hashes, notify_email)?
-        } else {
-            // 若事件僅涉及根目錄的 hashes.txt 本身，略過避免無限迴圈
-            if event.paths.iter().all(|p| is_hashes_file(p, hashes_path)) {
-                return Ok(());
-            }
-            plan_event(event, hashes_path, file_hashes, notify_email)?
-        };
+    let outcome = plan_rescan(watch_dir, hashes_path, file_hashes, notify_email)?;
 
     if outcome.hashes == *file_hashes {
         return Ok(());
@@ -243,7 +254,7 @@ fn plan_rescan(
     file_hashes: &HashMap<String, String>,
     notify_email: &str,
 ) -> Result<EventOutcome> {
-    let hashes = scan_directory(watch_dir, hashes_path)?;
+    let hashes = scan_directory(watch_dir, hashes_path, file_hashes)?;
     let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
     let mut emails = Vec::new();
 
@@ -281,8 +292,13 @@ fn plan_rescan(
     Ok(EventOutcome { hashes, emails })
 }
 
+/// 是否為根目錄的 `hashes.txt` 或其暫存檔
 fn is_hashes_file(path: &Path, hashes_path: &Path) -> bool {
-    path == hashes_path
+    path == hashes_path || path == temp_hashes_path(hashes_path)
+}
+
+fn temp_hashes_path(hashes_path: &Path) -> PathBuf {
+    hashes_path.with_extension("txt.tmp")
 }
 
 /// 將路徑轉為一致的 key（優先使用 canonical 絕對路徑）
@@ -306,7 +322,7 @@ fn load_hashes(watch_dir: &Path, hashes_path: &Path) -> Result<HashMap<String, S
             Ok(hashes)
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            scan_directory(watch_dir, hashes_path)
+            scan_directory(watch_dir, hashes_path, &HashMap::new())
         }
         Err(e) => Err(e).context("無法開啟 hashes.txt"),
     }
@@ -314,9 +330,9 @@ fn load_hashes(watch_dir: &Path, hashes_path: &Path) -> Result<HashMap<String, S
 
 /// 解析雜湊紀錄行：新格式為 tab 分隔，舊格式為第一個冒號分隔（向下相容）
 fn parse_hash_line(line: &str) -> Option<(String, String)> {
-    if let Some((path, hash)) = line.split_once('\t') {
+    if let Some((path, hash)) = line.rsplit_once('\t') {
         if !path.is_empty() && !hash.is_empty() {
-            return Some((path.to_string(), hash.to_string()));
+            return Some((path.replace('\0', "\n"), hash.to_string()));
         }
     }
     let mut parts = line.splitn(2, ':');
@@ -329,47 +345,99 @@ fn parse_hash_line(line: &str) -> Option<(String, String)> {
 }
 
 /// 遞迴掃描監控目錄內所有檔案（與 watcher 的 Recursive 範圍一致）
-fn scan_directory(watch_dir: &Path, hashes_path: &Path) -> Result<HashMap<String, String>> {
+///
+/// 無法讀取的項目沿用 `known` 中的舊雜湊，避免誤報為刪除；根目錄無法讀取則回傳錯誤。
+fn scan_directory(
+    watch_dir: &Path,
+    hashes_path: &Path,
+    known: &HashMap<String, String>,
+) -> Result<HashMap<String, String>> {
     let mut hashes = HashMap::new();
-    scan_directory_inner(watch_dir, hashes_path, &mut hashes)?;
+    let mut visited = HashSet::new();
+    scan_directory_inner(watch_dir, hashes_path, known, &mut visited, &mut hashes)?;
     Ok(hashes)
 }
 
 fn scan_directory_inner(
     dir: &Path,
     hashes_path: &Path,
+    known: &HashMap<String, String>,
+    visited: &mut HashSet<PathBuf>,
     hashes: &mut HashMap<String, String>,
 ) -> Result<()> {
-    for entry in fs::read_dir(dir).with_context(|| format!("無法讀取目錄: {}", dir.display()))?
-    {
-        let entry = entry?;
-        let path = entry.path();
+    let context = || format!("無法讀取目錄: {}", dir.display());
+    // 避免 symlink 迴圈造成重複掃描
+    if !visited.insert(dir.canonicalize().with_context(context)?) {
+        return Ok(());
+    }
 
+    for entry in fs::read_dir(dir).with_context(context)? {
+        let path = entry.with_context(context)?.path();
         if is_hashes_file(&path, hashes_path) {
             continue;
         }
 
-        if path.is_dir() {
-            scan_directory_inner(&path, hashes_path, hashes)?;
-        } else if path.is_file() {
+        if let Err(e) = scan_entry(&path, hashes_path, known, visited, hashes) {
+            // 掃描途中消失的檔案與失效的 symlink 視為不存在
+            if is_not_found(&e) {
+                continue;
+            }
+            eprintln!("無法掃描，沿用舊雜湊: {e:#}");
             let key = path_key(&path)?;
-            let hash = calculate_hash(&path)?;
-            hashes.insert(key, hash);
+            for (known_path, hash) in known {
+                if Path::new(known_path).starts_with(&key) {
+                    hashes
+                        .entry(known_path.clone())
+                        .or_insert_with(|| hash.clone());
+                }
+            }
         }
     }
     Ok(())
 }
 
+fn scan_entry(
+    path: &Path,
+    hashes_path: &Path,
+    known: &HashMap<String, String>,
+    visited: &mut HashSet<PathBuf>,
+    hashes: &mut HashMap<String, String>,
+) -> Result<()> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("無法讀取檔案資訊: {}", path.display()))?;
+    if metadata.is_dir() {
+        scan_directory_inner(path, hashes_path, known, visited, hashes)?;
+    } else if metadata.is_file() {
+        hashes.insert(path_key(path)?, calculate_hash(path)?);
+    }
+    Ok(())
+}
+
+fn is_not_found(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// 先寫入暫存檔再取代原檔，避免中途失敗留下殘缺的 `hashes.txt`
 fn write_hashes(hashes: &HashMap<String, String>, hashes_path: &Path) -> Result<()> {
+    let temp_path = temp_hashes_path(hashes_path);
     let file =
-        File::create(hashes_path).with_context(|| format!("無法寫入 {}", hashes_path.display()))?;
+        File::create(&temp_path).with_context(|| format!("無法寫入 {}", temp_path.display()))?;
     let mut writer = BufWriter::new(file);
 
     for (path, hash) in hashes {
-        // tab 分隔避免路徑中的冒號造成解析錯誤
+        // 以最後一個 tab 分隔；路徑不可能含 NUL，用來代替換行以維持一行一筆
+        let path = path.replace('\n', "\0");
         writeln!(writer, "{path}\t{hash}").context("寫入 hashes.txt 失敗")?;
     }
-    Ok(())
+    writer.flush().context("寫入 hashes.txt 失敗")?;
+    writer
+        .get_ref()
+        .sync_all()
+        .context("寫入 hashes.txt 失敗")?;
+    fs::rename(&temp_path, hashes_path)
+        .with_context(|| format!("無法取代 {}", hashes_path.display()))
 }
 
 fn calculate_hash(path: &Path) -> Result<String> {
@@ -380,96 +448,6 @@ fn calculate_hash(path: &Path) -> Result<String> {
     Ok(hex::encode(sha256.finalize()))
 }
 
-fn plan_event(
-    event: &DebouncedEvent,
-    hashes_path: &Path,
-    file_hashes: &HashMap<String, String>,
-    notify_email: &str,
-) -> Result<EventOutcome> {
-    use notify::EventKind;
-
-    let mut hashes = file_hashes.clone();
-    let mut emails = Vec::new();
-    let timestamp = Local::now().format("%Y-%m-%d %H:%M:%S");
-
-    match &event.kind {
-        EventKind::Create(_) | EventKind::Modify(_) => {
-            for path in &event.paths {
-                if !path.is_file() || is_hashes_file(path, hashes_path) {
-                    continue;
-                }
-
-                let key = path_key(path)?;
-                let new_hash = calculate_hash(path)?;
-                if hashes.get(&key).is_some_and(|old| old == &new_hash) {
-                    continue;
-                }
-
-                let body = match hashes.get(&key) {
-                    Some(old_hash) => format!(
-                        "檔案變動時間: {timestamp}\n路徑: {key}\n原始雜湊值: {old_hash}\n新的雜湊值: {new_hash}"
-                    ),
-                    None => format!(
-                        "檔案變動時間: {timestamp}\n路徑: {key}\n新的雜湊值: {new_hash}"
-                    ),
-                };
-                hashes.insert(key, new_hash);
-                emails.push(EmailJob {
-                    to: notify_email.to_string(),
-                    body,
-                });
-            }
-        }
-        EventKind::Remove(_) => {
-            for path in &event.paths {
-                if is_hashes_file(path, hashes_path) {
-                    continue;
-                }
-                let Some(key) = find_hash_key(&hashes, path) else {
-                    continue;
-                };
-                let Some(old_hash) = hashes.remove(&key) else {
-                    continue;
-                };
-                emails.push(EmailJob {
-                    to: notify_email.to_string(),
-                    body: format!(
-                        "檔案刪除時間: {timestamp}\n路徑: {key}\n刪除前雜湊值: {old_hash}"
-                    ),
-                });
-            }
-        }
-        _ => {}
-    }
-
-    Ok(EventOutcome { hashes, emails })
-}
-
-/// 在雜湊表中尋找與事件路徑對應的 key（刪除時路徑可能無法 canonicalize）
-fn find_hash_key(hashes: &HashMap<String, String>, path: &Path) -> Option<String> {
-    let lossy = path.to_string_lossy().into_owned();
-    if hashes.contains_key(&lossy) {
-        return Some(lossy);
-    }
-    if let Ok(canonical) = path_key(path) {
-        if hashes.contains_key(&canonical) {
-            return Some(canonical);
-        }
-    }
-    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-        if let Ok(parent) = parent.canonicalize() {
-            let resolved = parent.join(name).to_string_lossy().into_owned();
-            if hashes.contains_key(&resolved) {
-                return Some(resolved);
-            }
-        }
-    }
-    hashes
-        .keys()
-        .find(|k| Path::new(k.as_str()) == path)
-        .cloned()
-}
-
 fn queue_email(email_tx: &Sender<EmailJob>, email: EmailJob) -> Result<()> {
     email_tx.send(email).context("郵件佇列已關閉")?;
     Ok(())
@@ -478,11 +456,9 @@ fn queue_email(email_tx: &Sender<EmailJob>, email: EmailJob) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use notify::event::{DataChange, ModifyKind, RemoveKind};
-    use notify::{Event, EventKind};
-    use notify_debouncer_full::DebouncedEvent;
-    use std::sync::mpsc::{self, Receiver};
-    use std::time::Instant;
+    use notify::event::{AccessKind, Flag, ModifyKind};
+    use notify::Event;
+    use std::sync::mpsc::Receiver;
     use tempfile::tempdir;
 
     fn key(path: &Path) -> String {
@@ -490,13 +466,6 @@ mod tests {
             .unwrap_or_else(|_| path.to_path_buf())
             .to_string_lossy()
             .into_owned()
-    }
-
-    fn debounced_event(kind: EventKind, paths: &[&Path]) -> DebouncedEvent {
-        let event = paths.iter().fold(Event::new(kind), |event, path| {
-            event.add_path((*path).to_path_buf())
-        });
-        DebouncedEvent::new(event, Instant::now())
     }
 
     fn queued_jobs(rx: &Receiver<EmailJob>) -> Vec<EmailJob> {
@@ -526,7 +495,7 @@ mod tests {
         fs::write(&file, "initial").unwrap();
         let hashes_path = temp.path().join(HASHES_FILENAME);
 
-        let hashes = scan_directory(temp.path(), &hashes_path).unwrap();
+        let hashes = scan_directory(temp.path(), &hashes_path, &HashMap::new()).unwrap();
 
         assert_eq!(
             hashes.get(&key(&file)),
@@ -539,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn process_file_lifecycle_updates_hashes_and_queues_notifications() {
+    fn file_lifecycle_updates_hashes_and_queues_notifications() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("watched.txt");
         let hashes_path = temp.path().join(HASHES_FILENAME);
@@ -547,8 +516,7 @@ mod tests {
         let mut hashes = HashMap::new();
 
         fs::write(&file, "one").unwrap();
-        process_debounced_event(
-            &debounced_event(EventKind::Create(notify::event::CreateKind::File), &[&file]),
+        reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -564,11 +532,7 @@ mod tests {
         assert_eq!(load_hashes(temp.path(), &hashes_path).unwrap(), hashes);
 
         fs::write(&file, "two").unwrap();
-        process_debounced_event(
-            &debounced_event(
-                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-                &[&file],
-            ),
+        reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -579,11 +543,7 @@ mod tests {
         assert_eq!(queued_jobs(&rx).len(), 1);
 
         let unchanged = hashes.clone();
-        process_debounced_event(
-            &debounced_event(
-                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-                &[&file],
-            ),
+        reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -595,8 +555,7 @@ mod tests {
         assert!(queued_jobs(&rx).is_empty());
 
         fs::remove_file(&file).unwrap();
-        process_debounced_event(
-            &debounced_event(EventKind::Remove(RemoveKind::File), &[&file]),
+        reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -610,21 +569,17 @@ mod tests {
     }
 
     #[test]
-    fn rename_event_removes_old_hash_and_persists_new_path() {
+    fn rename_removes_old_hash_and_persists_new_path() {
         let temp = tempdir().unwrap();
         let old_path = temp.path().join("old.txt");
         let new_path = temp.path().join("new.txt");
         let hashes_path = temp.path().join(HASHES_FILENAME);
         fs::write(&old_path, "same contents").unwrap();
-        let mut hashes = scan_directory(temp.path(), &hashes_path).unwrap();
+        let mut hashes = scan_directory(temp.path(), &hashes_path, &HashMap::new()).unwrap();
         let (tx, rx) = mpsc::channel();
 
         fs::rename(&old_path, &new_path).unwrap();
-        process_debounced_event(
-            &debounced_event(
-                EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)),
-                &[&old_path, &new_path],
-            ),
+        reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -653,17 +608,13 @@ mod tests {
         fs::write(&root_hashes, "root state").unwrap();
         fs::write(&nested_hashes, "initial").unwrap();
 
-        let mut hashes = scan_directory(temp.path(), &root_hashes).unwrap();
+        let mut hashes = scan_directory(temp.path(), &root_hashes, &HashMap::new()).unwrap();
         assert!(hashes.contains_key(&key(&nested_hashes)));
         assert!(!hashes.contains_key(&key(&root_hashes)));
 
         fs::write(&nested_hashes, "changed").unwrap();
         let (tx, rx) = mpsc::channel();
-        process_debounced_event(
-            &debounced_event(
-                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
-                &[&nested_hashes],
-            ),
+        reconcile(
             temp.path(),
             &root_hashes,
             &mut hashes,
@@ -680,18 +631,6 @@ mod tests {
     }
 
     #[test]
-    fn remove_does_not_guess_hash_by_basename() {
-        let temp = tempdir().unwrap();
-        let first = temp.path().join("first/file.txt");
-        let second = temp.path().join("second/file.txt");
-        let mut hashes = HashMap::new();
-        hashes.insert(first.to_string_lossy().into_owned(), "first".to_string());
-        hashes.insert(second.to_string_lossy().into_owned(), "second".to_string());
-
-        assert_eq!(find_hash_key(&hashes, Path::new("file.txt")), None);
-    }
-
-    #[test]
     fn closed_email_queue_does_not_block_hash_persistence() {
         let temp = tempdir().unwrap();
         let file = temp.path().join("watched.txt");
@@ -701,8 +640,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         drop(rx);
 
-        let result = process_debounced_event(
-            &debounced_event(EventKind::Create(notify::event::CreateKind::File), &[&file]),
+        let result = reconcile(
             temp.path(),
             &hashes_path,
             &mut hashes,
@@ -719,5 +657,121 @@ mod tests {
             hashes.get(&key(&file)),
             Some(&calculate_hash(&file).unwrap())
         );
+    }
+
+    #[test]
+    fn removed_directory_reports_every_file() {
+        let temp = tempdir().unwrap();
+        let sub = temp.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("a"), "a").unwrap();
+        fs::write(sub.join("b"), "b").unwrap();
+        let hashes_path = temp.path().join(HASHES_FILENAME);
+        let mut hashes = scan_directory(temp.path(), &hashes_path, &HashMap::new()).unwrap();
+        let (tx, rx) = mpsc::channel();
+
+        fs::remove_dir_all(&sub).unwrap();
+        reconcile(
+            temp.path(),
+            &hashes_path,
+            &mut hashes,
+            "to@example.com",
+            &tx,
+        )
+        .unwrap();
+
+        assert!(hashes.is_empty());
+        assert_eq!(queued_jobs(&rx).len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_entries_keep_known_hashes_without_blocking_others() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let locked_file = root.join("locked.txt");
+        let locked_dir = root.join("locked");
+        fs::create_dir(&locked_dir).unwrap();
+        fs::write(&locked_file, "a").unwrap();
+        fs::write(locked_dir.join("inner.txt"), "b").unwrap();
+        let hashes_path = root.join(HASHES_FILENAME);
+        let known = scan_directory(&root, &hashes_path, &HashMap::new()).unwrap();
+        fs::write(root.join("new.txt"), "c").unwrap();
+
+        let set_mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap()
+        };
+        // 目錄分別測試完全不可讀 (000) 與可列出但不可存取 (400)
+        let mut results = Vec::new();
+        for dir_mode in [0o000, 0o400] {
+            set_mode(&locked_file, 0o000);
+            set_mode(&locked_dir, dir_mode);
+            results.push(scan_directory(&root, &hashes_path, &known));
+            set_mode(&locked_file, 0o600);
+            set_mode(&locked_dir, 0o700);
+        }
+
+        for result in results {
+            let hashes = result.unwrap();
+            assert_eq!(hashes.len(), 3);
+            assert!(known
+                .iter()
+                .all(|(path, hash)| hashes.get(path) == Some(hash)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_is_scanned_once() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("a"), "a").unwrap();
+        std::os::unix::fs::symlink(".", temp.path().join("loop1")).unwrap();
+        std::os::unix::fs::symlink(".", temp.path().join("loop2")).unwrap();
+        let hashes_path = temp.path().join(HASHES_FILENAME);
+
+        let hashes = scan_directory(temp.path(), &hashes_path, &HashMap::new()).unwrap();
+        assert_eq!(hashes.len(), 1);
+    }
+
+    #[test]
+    fn missing_root_is_an_error_instead_of_mass_deletion() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("gone");
+        let known = HashMap::from([("x".to_string(), "hash".to_string())]);
+        assert!(scan_directory(&root, &root.join(HASHES_FILENAME), &known).is_err());
+    }
+
+    #[test]
+    fn special_characters_in_paths_round_trip() {
+        let temp = tempdir().unwrap();
+        let hashes_path = temp.path().join(HASHES_FILENAME);
+        let hashes = HashMap::from([("/tmp/a\tb\nc:d".to_string(), "012345".to_string())]);
+
+        write_hashes(&hashes, &hashes_path).unwrap();
+        assert_eq!(load_hashes(temp.path(), &hashes_path).unwrap(), hashes);
+        assert!(!temp_hashes_path(&hashes_path).exists());
+    }
+
+    #[test]
+    fn only_relevant_events_trigger_scan() {
+        let hashes_path = Path::new("/watch/hashes.txt");
+        let temp_path = temp_hashes_path(hashes_path);
+        let file = Path::new("/watch/file");
+        let modify = EventKind::Modify(ModifyKind::Any);
+        let check =
+            |event: Event| needs_scan(&DebouncedEvent::new(event, Instant::now()), hashes_path);
+
+        assert!(check(Event::new(modify).add_path(file.into())));
+        assert!(!check(
+            Event::new(modify)
+                .add_path(temp_path)
+                .add_path(hashes_path.into())
+        ));
+        assert!(!check(
+            Event::new(EventKind::Access(AccessKind::Any)).add_path(file.into())
+        ));
+        assert!(check(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
     }
 }
