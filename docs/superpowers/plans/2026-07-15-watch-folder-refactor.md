@@ -17,7 +17,7 @@
 - 啟動時將監控目錄 canonicalize，掃描、事件與 hash key 使用一致的絕對路徑。
 - 只排除監控根目錄的 `hashes.txt`；子目錄中的同名檔案必須被監控。
 - 實作完成後 `cargo test` 與 `cargo fmt -- --check` 必須成功。
-- 不修改 `.codegraph/`、`.serena/`、`AGENTS.md` 或其他與本任務無關的使用者檔案。
+- 不修改 `.codegraph/`、`AGENTS.md` 或其他與本任務無關的使用者檔案。
 
 ---
 
@@ -44,7 +44,7 @@
   - `scan_directory_and_hashes_round_trip`
   - `process_file_lifecycle_updates_hashes_and_queues_notifications`
 
-- [ ] **Step 1: 新增測試依賴**
+- [x] **Step 1: 新增測試依賴**
 
 在 `Cargo.toml` 的 dependencies 區段後加入：
 
@@ -61,7 +61,7 @@ cargo test parse_hash_line_supports_tab_and_legacy_formats -- --exact
 
 Expected: 測試可能因 test module 尚未存在而顯示找不到測試；此步只確認 Cargo 能解析新增的 dev dependency。
 
-- [ ] **Step 2: 加入測試 helper 與基準測試**
+- [x] **Step 2: 加入測試 helper 與基準測試**
 
 在 `src/main.rs` 最後加入以下測試模組。測試使用絕對暫存路徑，使目前的 `path_key` 與後續 canonicalize 設計都能使用相同 key：
 
@@ -199,7 +199,7 @@ mod tests {
 }
 ~~~
 
-- [ ] **Step 3: 執行基準測試**
+- [x] **Step 3: 執行基準測試**
 
 執行：
 
@@ -211,7 +211,7 @@ cargo test tests::process_file_lifecycle_updates_hashes_and_queues_notifications
 
 Expected: 三個測試全部 PASS。這一步只建立目前功能的可重跑基準，不修正上一輪 review 的三個問題。
 
-- [ ] **Step 4: 確認只包含預期檔案並提交**
+- [x] **Step 4: 確認只包含預期檔案並提交**
 
 執行：
 
@@ -222,7 +222,7 @@ git add Cargo.toml Cargo.lock src/main.rs
 git commit -m "test: cover existing watch folder behavior"
 ~~~
 
-Expected: commit 只包含 Cargo manifest／lockfile 與 `src/main.rs` 的測試變更；`.codegraph/`、`.serena/`、`AGENTS.md` 保持未追蹤且未被加入。
+Expected: commit 只包含 Cargo manifest／lockfile 與 `src/main.rs` 的測試變更；`.codegraph/`、`AGENTS.md` 保持未追蹤且未被加入。
 
 ## Task 2: 加入三個問題的預期失敗回歸測試
 
@@ -235,7 +235,7 @@ Expected: commit 只包含 Cargo manifest／lockfile 與 `src/main.rs` 的測試
 - Consumes: Task 1 的 `key`、`debounced_event`、`queued_jobs` helper 與目前事件處理函式。
 - Produces: 四個回歸測試；前三個直接覆蓋 review 問題，第四個防止刪除事件以 basename 猜錯檔案。
 
-- [ ] **Step 1: 加入 rename 回歸測試**
+- [x] **Step 1: 加入 rename 回歸測試**
 
 在 test module 加入：
 
@@ -271,7 +271,7 @@ fn rename_event_removes_old_hash_and_persists_new_path() {
 }
 ~~~
 
-- [ ] **Step 2: 加入 nested hashes 與 basename 回歸測試**
+- [x] **Step 2: 加入 nested hashes 與 basename 回歸測試**
 
 加入：
 
@@ -321,7 +321,7 @@ fn remove_does_not_guess_hash_by_basename() {
 }
 ~~~
 
-- [ ] **Step 3: 加入郵件 channel 關閉回歸測試**
+- [x] **Step 3: 加入郵件 channel 關閉回歸測試**
 
 加入：
 
@@ -351,7 +351,7 @@ fn closed_email_queue_does_not_block_hash_persistence() {
 }
 ~~~
 
-- [ ] **Step 4: 分別執行回歸測試，確認它們先失敗**
+- [x] **Step 4: 分別執行回歸測試，確認它們先失敗**
 
 執行：
 
@@ -364,7 +364,7 @@ cargo test tests::closed_email_queue_does_not_block_hash_persistence -- --exact
 
 Expected: 每個命令都 FAIL，原因分別是舊 rename key 未移除、basename 排除過寬、刪除 fallback 會猜路徑，以及 queue error 會向上傳播。此時不修改 production code。
 
-- [ ] **Step 5: 提交預期失敗的測試**
+- [x] **Step 5: 提交預期失敗的測試**
 
 執行：
 
@@ -390,7 +390,7 @@ Expected: commit 只包含四個回歸測試；測試在此 commit 暫時失敗�
 - Consumes: Task 2 的 rename、nested hashes 與 basename 回歸測試。
 - Produces: 所有路徑使用一致的 canonical root；rename 事件進入 rescan；移除危險的 basename fallback。
 
-- [ ] **Step 1: 將監控目錄 canonicalize**
+- [x] **Step 1: 將監控目錄 canonicalize**
 
 把 `run` 中建立監控目錄的程式碼改為：
 
@@ -402,7 +402,7 @@ let notify_email = args[2].clone();
 
 移除後方原本單獨的 `if !watch_dir.is_dir()` 檢查，因為 `canonicalize` 已同時驗證路徑可讀且存在；保留錯誤訊息中的使用者輸入路徑。
 
-- [ ] **Step 2: 只排除根目錄的 hashes.txt**
+- [x] **Step 2: 只排除根目錄的 hashes.txt**
 
 將 `is_hashes_file` 改成：
 
@@ -414,7 +414,7 @@ fn is_hashes_file(path: &Path, hashes_path: &Path) -> bool {
 
 因為 Task 3 Step 1 已讓 watcher、scan 與 `hashes_path` 都使用同一個 canonical root，不能再用 basename 比較。
 
-- [ ] **Step 3: 移除 basename fallback**
+- [x] **Step 3: 移除 basename fallback**
 
 將 `find_hash_key` 改成只檢查 raw path 與 canonical path：
 
@@ -434,7 +434,7 @@ fn find_hash_key(hashes: &HashMap<String, String>, path: &Path) -> Option<String
 
 不要保留依 basename 尋找的 `or_else` 分支；找不到確定的完整 key 時必須回傳 `None`，不可刪除不確定的同名檔案。
 
-- [ ] **Step 4: 將 rename 事件導向 rescan**
+- [x] **Step 4: 將 rename 事件導向 rescan**
 
 在 `process_debounced_event` 的 `match &event.kind` 中，將 rename match 放在一般 `Modify` 前面：
 
@@ -484,7 +484,7 @@ match &event.kind {
 
 此步只新增 `ModifyKind` import 與 rename arm；Task 4 才會將兩個 helper 改為不接收 `email_tx` 的規劃式介面。
 
-- [ ] **Step 5: 執行已修正範圍的測試**
+- [x] **Step 5: 執行已修正範圍的測試**
 
 執行：
 
@@ -496,7 +496,9 @@ cargo test tests::remove_does_not_guess_hash_by_basename -- --exact
 
 Expected: 三個測試 PASS；`closed_email_queue_does_not_block_hash_persistence` 仍 FAIL，因為郵件 queue 與狀態提交尚未拆開。
 
-- [ ] **Step 6: 提交路徑與 rename 修正**
+- [x] **Step 6: 提交路徑與 rename 修正**
+
+> 實際結果：未獨立提交，變更併入 Task 4 的 commit `c9f13e6`。
 
 執行：
 
@@ -524,7 +526,7 @@ git commit -m "fix: reconcile renamed files and preserve nested hashes"
   - `fn handle_file_change(hashes: &mut HashMap<String, String>, path: &Path, notify_email: &str) -> Result<Option<EmailJob>>`
   - `fn handle_file_remove(hashes: &mut HashMap<String, String>, path: &Path, notify_email: &str) -> Result<Option<EmailJob>>`
 
-- [ ] **Step 1: 建立 EventOutcome 與提交流程**
+- [x] **Step 1: 建立 EventOutcome 與提交流程**
 
 在事件函式附近加入：
 
@@ -571,7 +573,7 @@ fn process_debounced_event(
 
 這裡只能在 `write_hashes` 成功後移動 `outcome.hashes`；queue error 不得使用 `?` 向上傳播。
 
-- [ ] **Step 2: 實作 plan_event**
+- [x] **Step 2: 實作 plan_event**
 
 加入以下完整分流規則；所有一般事件都以 `current_hashes.clone()` 作為工作副本：
 
@@ -632,7 +634,7 @@ fn plan_event(
 
 事件中任一檔案讀取／雜湊錯誤都會讓 `plan_event` 返回 Err；因為工作副本尚未提交，原本的 `file_hashes` 不會被改動。
 
-- [ ] **Step 3: 將檔案 helper 改為只產生 EmailJob**
+- [x] **Step 3: 將檔案 helper 改為只產生 EmailJob**
 
 從 `handle_file_change` 與 `handle_file_remove` 移除 `email_tx: &Sender<EmailJob>` 參數與 `queue_email` 呼叫。兩個 helper 仍先更新傳入的工作副本，然後分別回傳：
 
@@ -651,7 +653,7 @@ Ok(None)
 
 保留既有通知 body 的文字格式與 timestamp 行為，不在本次重構修改郵件內容。
 
-- [ ] **Step 4: 將 rescan_and_notify 改為 plan_rescan**
+- [x] **Step 4: 將 rescan_and_notify 改為 plan_rescan**
 
 將函式改為：
 
@@ -704,7 +706,7 @@ fn plan_rescan(
 
 不要在 `plan_rescan` 中呼叫 `write_hashes` 或 `queue_email`；兩者都由 `process_debounced_event` 的提交階段負責。
 
-- [ ] **Step 5: 執行 queue failure 與完整測試**
+- [x] **Step 5: 執行 queue failure 與完整測試**
 
 執行：
 
@@ -716,7 +718,7 @@ cargo fmt -- --check
 
 Expected: queue failure 測試 PASS，所有測試 PASS，fmt check PASS。主迴圈在 worker 已結束時仍會寫入 `hashes.txt`，只會輸出通知佇列失敗訊息。
 
-- [ ] **Step 6: 提交交易式事件處理重構**
+- [x] **Step 6: 提交交易式事件處理重構**
 
 執行：
 
@@ -731,14 +733,14 @@ git commit -m "fix: persist hashes before best-effort notifications"
 **Files:**
 
 - Inspect only: `Cargo.toml`、`Cargo.lock`、`src/main.rs`、已提交的 spec 與 plan。
-- Do not modify: `.codegraph/`、`.serena/`、`AGENTS.md`。
+- Do not modify: `.codegraph/`、`AGENTS.md`。
 
 **Interfaces:**
 
 - Consumes: Task 4 完成的測試與事件處理實作。
 - Produces: 可交付的測試結果、格式結果與乾淨的任務 diff。
 
-- [ ] **Step 1: 執行完整測試**
+- [x] **Step 1: 執行完整測試**
 
 ~~~bash
 cargo test
@@ -746,7 +748,7 @@ cargo test
 
 Expected: test result 顯示所有 unit tests passed，沒有 failed、ignored 以外的未通過測試。
 
-- [ ] **Step 2: 執行格式與 diff 驗證**
+- [x] **Step 2: 執行格式與 diff 驗證**
 
 ~~~bash
 cargo fmt -- --check
@@ -754,9 +756,9 @@ git diff --check HEAD~3..HEAD
 git status --short --branch
 ~~~
 
-Expected: fmt 與 diff check 都沒有輸出錯誤；status 只保留原本未追蹤的 `.codegraph/`、`.serena/`、`AGENTS.md`，不出現未提交的 Cargo 或 Rust 變更。
+Expected: fmt 與 diff check 都沒有輸出錯誤；status 只保留原本未追蹤的 `.codegraph/`、`AGENTS.md`，不出現未提交的 Cargo 或 Rust 變更。
 
-- [ ] **Step 3: 以測試名稱核對需求覆蓋**
+- [x] **Step 3: 以測試名稱核對需求覆蓋**
 
 ~~~bash
 cargo test tests::parse_hash_line_supports_tab_and_legacy_formats -- --exact
@@ -770,7 +772,7 @@ cargo test tests::remove_does_not_guess_hash_by_basename -- --exact
 
 Expected: 七個明確需求測試全部 PASS。
 
-- [ ] **Step 4: 交付摘要**
+- [x] **Step 4: 交付摘要**
 
 回報以下內容，不宣稱未實際執行的驗證：
 
