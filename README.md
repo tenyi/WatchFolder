@@ -40,7 +40,7 @@ cp .env.example .env
 | 變數 | 必填 | 預設值 | 說明 |
 |------|------|--------|------|
 | `SMTP_HOST` | ✅ | — | SMTP 伺服器主機 |
-| `SMTP_PORT` | ❌ | `587` | SMTP 通訊埠 |
+| `SMTP_PORT` | ❌ | `587` | SMTP 通訊埠；`465` 使用直接 TLS，其他埠使用 STARTTLS（伺服器必須支援） |
 | `SMTP_USERNAME` | ✅ | — | SMTP 帳號 |
 | `SMTP_PASSWORD` | ✅ | — | SMTP 密碼 |
 | `SMTP_FROM` | ✅ | — | 寄件者，可含顯示名稱，例如 `監控程式 <monitor@example.com>` |

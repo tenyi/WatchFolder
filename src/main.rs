@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use chrono::Local;
-use lettre::message::Mailbox;
+use lettre::message::{header::ContentType, Mailbox};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{Message, SmtpTransport, Transport};
 use notify::{EventKind, RecursiveMode};
@@ -197,7 +197,13 @@ fn spawn_email_worker(smtp: SmtpConfig) -> Sender<EmailJob> {
 
 fn build_mailer(smtp: &SmtpConfig) -> Result<SmtpTransport> {
     let creds = Credentials::new(smtp.username.clone(), smtp.password.clone());
-    Ok(SmtpTransport::relay(&smtp.host)
+    // 465 一連線即為 TLS；其他埠先明文連線再以 STARTTLS 升級，伺服器不支援時拒絕寄送
+    let builder = if smtp.port == 465 {
+        SmtpTransport::relay(&smtp.host)
+    } else {
+        SmtpTransport::starttls_relay(&smtp.host)
+    };
+    Ok(builder
         .with_context(|| format!("無法連線至 SMTP 伺服器: {}", smtp.host))?
         .port(smtp.port)
         .credentials(creds)
@@ -209,6 +215,7 @@ fn send_email(mailer: &SmtpTransport, from: &str, to: &str, body: &str) -> Resul
         .from(from.parse::<Mailbox>().context("SMTP_FROM 格式無效")?)
         .to(to.parse::<Mailbox>().context("通知電子郵件格式無效")?)
         .subject("檔案變動通知")
+        .header(ContentType::TEXT_PLAIN)
         .body(body.to_string())?;
 
     mailer.send(&email).context("SMTP 寄信失敗")?;
@@ -773,5 +780,41 @@ mod tests {
             Event::new(EventKind::Access(AccessKind::Any)).add_path(file.into())
         ));
         assert!(check(Event::new(EventKind::Other).set_flag(Flag::Rescan)));
+    }
+
+    #[test]
+    fn non_465_port_requires_starttls_before_login() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(b"220 test\r\n").unwrap();
+            // 只提供 AUTH、不提供 STARTTLS，客戶端不得送出帳密
+            let mut received = String::new();
+            for line in BufReader::new(stream.try_clone().unwrap()).lines() {
+                let Ok(line) = line else { break };
+                if line.starts_with("EHLO") {
+                    stream.write_all(b"250-test\r\n250 AUTH PLAIN\r\n").unwrap();
+                }
+                received.push_str(&line);
+            }
+            received
+        });
+        let mailer = build_mailer(&SmtpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "user".to_string(),
+            password: "secret".to_string(),
+            from: "from@example.com".to_string(),
+        })
+        .unwrap();
+
+        assert!(send_email(&mailer, "from@example.com", "to@example.com", "內容").is_err());
+        let received = server.join().unwrap();
+        assert!(received.starts_with("EHLO"), "{received}");
+        assert!(!received.contains("AUTH"), "{received}");
     }
 }
